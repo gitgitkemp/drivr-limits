@@ -14,7 +14,7 @@ on:
         default: ""
 
 permissions:
-  contents: write               # downloadbestanden als release
+  contents: write               # downloadbestanden en voorraad als release
   pages: write
   id-token: write
 
@@ -72,7 +72,7 @@ jobs:
           n=0
           for path in ${{ matrix.region.pbf }}; do
             n=$((n+1))
-            curl -fsSL --retry 8 --retry-all-errors --retry-delay 45 -o osm/raw.pbf "https://download.geofabrik.de/$path-latest.osm.pbf"
+            curl -fsSL --retry 20 --retry-all-errors --retry-delay 90 -o osm/raw.pbf "https://download.geofabrik.de/$path-latest.osm.pbf"
             osmium tags-filter osm/raw.pbf \
               w/highway=motorway,trunk,primary,secondary,tertiary,unclassified,residential,living_street,service,road,motorway_link,trunk_link,primary_link,secondary_link,tertiary_link \
               -o osm/roads.pbf --overwrite
@@ -107,9 +107,32 @@ jobs:
           merge-multiple: true
           path: dl
       - name: Samenvoegen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R: ${{ github.repository }}
+          ONLY: ${{ inputs.only }}
         run: |
-          mkdir -p parts
-          for f in dl/*.tgz; do tar -xzf "$f" -C parts; done
+          mkdir -p parts dl voorraad
+          # Een regio die nu niet lukte, houdt zijn laatste goede versie uit de voorraad.
+          if [ -z "$ONLY" ]; then
+            gh release view voorraad -R "$R" >/dev/null 2>&1 || gh release create voorraad -R "$R" --latest=false --title "Voorraad" --notes "Laatste goede versie per regio. Wordt door de workflow bijgewerkt. Data: OpenStreetMap-bijdragers, ODbL."
+            if [ "$(gh release view voorraad -R "$R" --json assets -q '.assets|length')" -gt 0 ]; then
+              gh release download voorraad -R "$R" -p 'tiles-*.tgz' -D voorraad
+            fi
+          fi
+          shopt -s nullglob
+          nieuw=(dl/*.tgz)
+          if [ ${#nieuw[@]} -gt 0 ]; then
+            cp -f "${nieuw[@]}" voorraad/
+            [ -n "$ONLY" ] || gh release upload voorraad -R "$R" --clobber "${nieuw[@]}"
+          fi
+          for f in voorraad/*.tgz; do tar -xzf "$f" -C parts; done
+          # Nooit een site publiceren waar een hele regio in ontbreekt
+          if [ -z "$ONLY" ]; then
+            for id in $(python3 -c "import json;print(*[r['id'] for r in json.load(open('regions.json'))['regions'] if r['site']=='${{ needs.plan.outputs.site }}'])"); do
+              [ -d "parts/$id" ] || { echo "::error::Regio $id ontbreekt en staat niet in de voorraad"; exit 1; }
+            done
+          fi
           python3 make_tiles.py merge site packs regions.json "${{ needs.plan.outputs.site }}" parts
           cp README.md site/README.md
           printf '<!doctype html><meta charset="utf-8"><title>Drivr limieten</title><p>Snelheidslimieten voor de Drivr-app. Data: &copy; OpenStreetMap-bijdragers, ODbL.</p>' > site/index.html
@@ -142,7 +165,8 @@ jobs:
 
   deploy:
     needs: merge
-    if: ${{ inputs.only == '' || inputs.only == null }}
+    # Ook publiceren als een regio mislukte: die houdt zijn vorige versie
+    if: ${{ !cancelled() && needs.merge.result == 'success' && (inputs.only == '' || inputs.only == null) }}
     runs-on: ubuntu-latest
     environment:
       name: github-pages
